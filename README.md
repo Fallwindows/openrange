@@ -4,7 +4,7 @@ A small backend service for counting cartons in shelf photos. A worker claims a 
 
 Stack: Python 3.11+, FastAPI, psycopg 3 (raw SQL, no ORM), Postgres 16, Alembic, pytest, uv.
 
-Time spent: started at 2:18 PM, finished in about 40 minutes (limit was four hours).
+Time spent: started at 2:18 PM, finished in about 50 minutes (limit was four hours).
 
 ## Setup and run
 
@@ -42,6 +42,29 @@ Note: `docker-compose.yml` only runs `create-test-db.sql` on a fresh volume. If 
 | `tests/test_export.py` | Only approved items; correct submission and decision IDs, including after rework; returned items excluded until re-approved; unclear exported as unclear |
 | `tests/test_concurrency.py` | 40 threads on 10 items give exactly 10 distinct claims; 20 on 1 item give 1; reclaim after expiry happens exactly once; two reviewers, one claim; 10 identical concurrent submits give 1 row and identical receipts; distinct keys on one claim give one winner; the same key on two claims at once gives one 201 and one 409 (submit and decide); 8 identical concurrent decisions give 1 row; a lease that expires while the request waits for the row lock is rejected |
 | `tests/test_smoke.py` | One end-to-end HTTP run through claim, submit, review, approve and export |
+
+### Stress test
+
+`scripts/stress.py` is a separate script (not part of `pytest`). Simulated workers and reviewers hit a running server over HTTP at once. About a third of submits and decisions are sent as 2-3 identical copies at the same instant; some claims are abandoned so they expire; some submits arrive after expiry; some retries are replayed after expiry; some keys are reused with a different payload. Afterwards it checks every response and the database: no overlapping leases, one submission and one decision per item per pass, nothing written on an expired lease, one row per retry key with identical receipts for every copy, no self-review, unclear never stored with a number, and the export matching the approved items exactly.
+
+```bash
+# scratch database + a multi-process server with a short lease
+docker compose exec db psql -U postgres -c "CREATE DATABASE review_stress"
+export DATABASE_URL=postgresql://postgres:postgres@localhost:5432/review_stress
+uv run alembic upgrade head
+CLAIM_TTL_SECONDS=2 uv run uvicorn app.main:app --port 8020 --workers 4 &
+uv run python scripts/stress.py --url http://localhost:8020 --database-url $DATABASE_URL --reset-database --ttl 2
+```
+
+`--reset-database` truncates every table in that database. Results on a laptop (4 server processes, 2-second lease):
+
+| Run | Agents | Items | Requests | Duplicate copies | Throughput | Rule violations |
+|---|---|---|---|---|---|---|
+| default, seed 1 | 65 workers, 25 reviewers | 500 | 10,478 | 986 | 413 req/s | 0 |
+| default, seed 2 | 65 workers, 25 reviewers | 500 | 7,954 | 863 | 425 req/s | 0 |
+| heavy, seed 3 | 160 workers, 60 reviewers | 2,000 | 39,244 | 4,086 | 387 req/s | 0 |
+
+In the heavy run, 637 items were returned for rework and all 2,000 ended approved and exported once each. This is evidence, not proof: the guarantee comes from the row locks and constraints, and the targeted tests above cover each race on its own.
 
 ## Walkthrough with curl
 
